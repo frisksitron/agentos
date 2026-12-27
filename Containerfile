@@ -72,7 +72,7 @@ RUN for g in render video docker; do \
     done && \
     sed -i 's/^DefaultZone=.*/DefaultZone=agentos/' /etc/firewalld/firewalld.conf && \
     firewall-offline-cmd --zone=trusted --add-interface=tailscale0 && \
-    systemctl mask boot.automount fedora-atomic-desktop-mandb-update.service fedora-atomic-desktop-appstream-cache-refresh.service NetworkManager-wait-online.service rpm-ostree-countme.timer && \
+    systemctl mask boot.automount mcelog.service fedora-atomic-desktop-mandb-update.service fedora-atomic-desktop-appstream-cache-refresh.service NetworkManager-wait-online.service rpm-ostree-countme.timer && \
     systemctl --global mask grub-boot-success.timer && \
     systemctl enable \
       sshd.service docker.socket tailscaled.service systemd-oomd.service agentos-growroot.service \
