@@ -1,0 +1,1 @@
+kargs = ["xe.force_probe=*", "module_blacklist=i915"]

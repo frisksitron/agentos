@@ -1,0 +1,9 @@
+{
+  "ip": "127.0.0.1",
+  "firewall-backend": "nftables",
+  "default-network-opts": {
+    "bridge": {
+      "com.docker.network.bridge.host_binding_ipv4": "127.0.0.1"
+    }
+  }
+}

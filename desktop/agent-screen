@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""agent-screen: isolated per-agent Wayland desktops (labwc + wayvnc/RFB + grim + private D-Bus + systemd slices).
+
+Usage:
+  agent-screen create <name> [--width 1280] [--height 720] [--replace]
+  agent-screen launch <name> -- <cmd...>
+  agent-screen env|list|gc|destroy <name|--all>
+  agent-screen shot <name> <out.png>
+  agent-screen move|click|double-click|drag|scroll|type|key <name> ...
+"""
+import contextlib, fcntl, json, os, pathlib, re, shutil, socket, struct, subprocess, sys, time
+
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+ROOT = pathlib.Path(RUNTIME) / "agent-screens"
+NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$")
+BTN_MASK = {"left": 1, "middle": 2, "right": 4}
+KEYSYMS = {
+    "Return": 0xFF0D, "Enter": 0xFF0D, "BackSpace": 0xFF08, "Tab": 0xFF09, "Escape": 0xFF1B, "Esc": 0xFF1B,
+    "Delete": 0xFFFF, "Insert": 0xFF63, "Home": 0xFF50, "End": 0xFF57, "Left": 0xFF51, "Up": 0xFF52,
+    "Right": 0xFF53, "Down": 0xFF54, "Page_Up": 0xFF55, "Page_Down": 0xFF56, "space": 0x20, "Space": 0x20, "\n": 0xFF0D, "\t": 0xFF09,
+    "ctrl": 0xFFE3, "Control_L": 0xFFE3, "control": 0xFFE3, "shift": 0xFFE1, "Shift_L": 0xFFE1,
+    "alt": 0xFFE9, "Alt_L": 0xFFE9, "super": 0xFFEB, "Super_L": 0xFFEB, "meta": 0xFFEB,
+    **{f"F{i}": 0xFFBD + i for i in range(1, 13)},
+}
+
+
+class RfbClient:
+    """Minimal RFB 3.8 client for localhost wayvnc (1:1 absolute pointer & keyboard)."""
+    def __init__(self, port: int, timeout: float = 5.0):
+        self.s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        self.s.settimeout(timeout)
+        if not self._recv(12).startswith(b"RFB "):
+            raise RuntimeError("bad RFB greeting")
+        self.s.sendall(b"RFB 003.008\n")
+        types = self._recv(self._recv(1)[0])
+        if 1 not in types:
+            raise RuntimeError("RFB SecurityType None not offered")
+        self.s.sendall(b"\x01")
+        if struct.unpack("!I", self._recv(4))[0] != 0:
+            raise RuntimeError("RFB auth failed")
+        self.s.sendall(b"\x01")
+        hdr = self._recv(24)
+        self.w, self.h = struct.unpack("!HH", hdr[:4])
+        self._recv(struct.unpack("!I", hdr[20:24])[0])
+
+    def _recv(self, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            c = self.s.recv(n - len(buf))
+            if not c:
+                raise EOFError("RFB closed")
+            buf.extend(c)
+        return bytes(buf)
+
+    def ptr(self, x: int, y: int, mask: int = 0):
+        self.s.sendall(struct.pack("!BBHH", 5, mask, max(0, min(self.w - 1, x)), max(0, min(self.h - 1, y))))
+
+    def key(self, sym: int, down: bool):
+        self.s.sendall(struct.pack("!BBHI", 4, int(down), 0, sym))
+
+    def warmup_keyboard(self):
+        # Tap Shift so wayvnc binds its virtual keymap before real keys.
+        self.key(KEYSYMS["shift"], True); time.sleep(0.015)
+        self.key(KEYSYMS["shift"], False); time.sleep(0.02)
+
+    def __enter__(self): return self
+    def __exit__(self, *_):
+        with contextlib.suppress(OSError):
+            self.s.close()
+
+
+def run(cmd, env=None, check=True):
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)} failed ({r.returncode}): {(r.stderr or r.stdout).strip()}")
+    return r
+
+def sdir(name: str) -> pathlib.Path:
+    if not NAME_RE.match(name):
+        sys.exit(f"invalid space name {name!r}")
+    return ROOT / name
+
+def meta_of(name: str) -> dict:
+    p = sdir(name) / "meta.json"
+    if not p.exists():
+        sys.exit(f"space {name!r} does not exist")
+    return json.loads(p.read_text())
+
+def slice_of(name: str) -> str:
+    # systemd reads "-" in a slice name as nesting: unescaped, destroying "web" also kills "web-2".
+    return "agent-screen-" + name.replace("-", "\\x2d") + ".slice"
+
+def active(unit: str) -> bool:
+    return run(["systemctl", "--user", "is-active", unit], check=False).stdout.strip() == "active"
+
+def teardown(name: str):
+    run(["systemctl", "--user", "stop", slice_of(name)], check=False)
+    shutil.rmtree(sdir(name), ignore_errors=True)
+
+@contextlib.contextmanager
+def lock():
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with open(ROOT / ".lock", "a+") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try: yield
+        finally: fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+def alloc_port() -> int:
+    used = set()
+    for p in ROOT.glob("*/meta.json"):
+        with contextlib.suppress(Exception):
+            m = json.loads(p.read_text())
+            if m.get("name") and m.get("state") != "starting" and not active(m.get("wm_unit", f"agent-screen-{m['name']}-wm.service")):
+                teardown(m["name"]); continue
+            used.add(m["vnc_port"])
+    for port in range(5920, 5960):
+        if port in used: continue
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if s.connect_ex(("127.0.0.1", port)) != 0:
+                return port
+    raise RuntimeError("no free VNC port")
+
+def env_of(m: dict) -> dict:
+    e = {**os.environ, "XDG_RUNTIME_DIR": RUNTIME, "WAYLAND_DISPLAY": m["wayland_display"],
+         "DBUS_SESSION_BUS_ADDRESS": m["dbus_address"], "XDG_CURRENT_DESKTOP": "labwc"}
+    if m.get("display"): e["DISPLAY"] = m["display"]
+    else: e.pop("DISPLAY", None)
+    return e
+
+def sym(tok: str) -> int:
+    if tok in KEYSYMS: return KEYSYMS[tok]
+    if len(tok) == 1: return ord(tok) if 0x20 <= ord(tok) <= 0x7E else (0x01000000 | ord(tok))
+    raise ValueError(f"unknown key: {tok!r}")
+
+def cmd_create(name: str, w: int, h: int, replace: bool):
+    d = sdir(name)
+    sl, dbus_u = slice_of(name), f"agent-screen-{name}-dbus.service"
+    with lock():
+        if d.exists():
+            old_wm = None
+            with contextlib.suppress(Exception):
+                old_wm = json.loads((d / "meta.json").read_text()).get("wm_unit")
+            if not replace and active(old_wm or f"agent-screen-{name}-wm.service"):
+                sys.exit(f"space {name!r} exists (use --replace)")
+            teardown(name)
+        port = alloc_port()
+        d.mkdir(parents=True, exist_ok=True)
+        mp = d / "meta.json"
+        mp.write_text(json.dumps({"name": name, "vnc_port": port, "state": "starting"}))
+        try:
+            # 1. Non-activating private D-Bus (avoids 25s portal/secrets timeout and cross-talk).
+            dsock, dconf = d / "bus", d / "dbus.conf"
+            daddr = f"unix:path={dsock}"
+            dconf.write_text(
+                f'<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" '
+                f'"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd"><busconfig><type>session</type>'
+                f'<listen>{daddr}</listen><auth>EXTERNAL</auth><policy context="default">'
+                f'<allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/>'
+                f'</policy></busconfig>\n'
+            )
+            run(["systemd-run", "--user", "--quiet", "--collect", f"--slice={sl}", f"--unit={dbus_u}",
+                 "--", "dbus-daemon", f"--config-file={dconf}", "--nofork", "--nopidfile"])
+            for _ in range(50):
+                if dsock.exists(): break
+                time.sleep(0.05)
+            if not dsock.exists() or not active(dbus_u):
+                raise RuntimeError("dbus-daemon failed")
+
+            # 2. Headless labwc + wayvnc (try GPU first, auto-fallback to pixman on virtual displays).
+            # Unbind desktop clicks: they open labwc's menu, and typing "e" there picks Exit and ends the screen.
+            unbind = "".join(f'<mousebind button="{b}" action="Press"><action name="None"/></mousebind>' for b in ("Left", "Middle", "Right"))
+            (d / "rc.xml").write_text('<?xml version="1.0"?><labwc_config><core><decoration>server</decoration></core>'
+                                      f'<mouse><default/><context name="Root">{unbind}</context></mouse></labwc_config>\n')
+            ef, auto, ctl = d / "env", d / "autostart", d / "wayvncctl"
+            auto.write_text(f'#!/bin/sh\nprintf "WAYLAND_DISPLAY=%s\\nDISPLAY=%s\\n" "$WAYLAND_DISPLAY" "${{DISPLAY:-}}" > "{ef}"\n')
+            auto.chmod(0o755)
+            rnode = pathlib.Path("/dev/dri/renderD128")
+            # virtio-gpu has a render node even without 3D; trying it costs 3 s and a wayvnc crash.
+            virtio = "virtio" in os.path.realpath("/sys/class/drm/renderD128/device/driver")
+            modes = ["gles2", "pixman"] if os.access(rnode, os.R_OK | os.W_OK) and not virtio else ["pixman"]
+            wl = xd = used = wm_used = ""
+            aw, ah, err = w, h, "failed"
+            ts = int(time.time() * 1000) % 1000000
+
+            for mode in modes:
+                wm = f"agent-screen-{name}-wm-{mode}-{ts}.service"
+                vnc = f"agent-screen-{name}-vnc-{mode}-{ts}.service"
+                ef.unlink(missing_ok=True); ctl.unlink(missing_ok=True)
+                extra = [f"WLR_RENDER_DRM_DEVICE={rnode}"] if mode == "gles2" else ["WLR_RENDERER=pixman"]
+                run(["systemd-run", "--user", "--quiet", "--collect", f"--slice={sl}", f"--unit={wm}",
+                     "-E", "WLR_BACKENDS=headless", "-E", "WLR_LIBINPUT_NO_DEVICES=1", "-E", "WLR_HEADLESS_OUTPUTS=1",
+                     "-E", f"XDG_RUNTIME_DIR={RUNTIME}", "-E", f"DBUS_SESSION_BUS_ADDRESS={daddr}",
+                     "-E", "XDG_CURRENT_DESKTOP=labwc", "-E", extra[0], "--", "labwc", "-C", str(d), "-s", str(auto)])
+                for _ in range(60):
+                    if (ef.exists() and ef.stat().st_size > 0) or not active(wm): break
+                    time.sleep(0.1)
+                if not ef.exists() or not active(wm):
+                    run(["systemctl", "--user", "stop", wm], check=False)
+                    err = f"labwc failed ({mode})"; continue
+                kv = dict(l.split("=", 1) for l in ef.read_text().splitlines() if "=" in l)
+                wl, xd = kv.get("WAYLAND_DISPLAY", ""), kv.get("DISPLAY", "")
+                if not wl:
+                    run(["systemctl", "--user", "stop", wm], check=False)
+                    err = f"no WAYLAND_DISPLAY ({mode})"; continue
+                if (w, h) != (1280, 720) and shutil.which("wlr-randr"):
+                    run(["wlr-randr", "--output", "HEADLESS-1", "--custom-mode", f"{w}x{h}@60Hz"],
+                        env={**os.environ, "XDG_RUNTIME_DIR": RUNTIME, "WAYLAND_DISPLAY": wl}, check=False)
+                run(["systemd-run", "--user", "--quiet", "--collect", f"--slice={sl}", f"--unit={vnc}",
+                     "-p", "KillSignal=SIGKILL",  # wayvnc segfaults on a clean stop
+                     "-E", f"XDG_RUNTIME_DIR={RUNTIME}", "-E", f"WAYLAND_DISPLAY={wl}", "-E", f"DBUS_SESSION_BUS_ADDRESS={daddr}",
+                     "--", "wayvnc", "-S", str(ctl), "127.0.0.1", str(port)])
+                for _ in range(50):
+                    if not active(vnc) or not active(wm): break
+                    try:
+                        with RfbClient(port, timeout=1.0) as c:
+                            if c.w > 0 and c.h > 0:
+                                aw, ah, used, wm_used = c.w, c.h, mode, wm; break
+                    except Exception:
+                        time.sleep(0.1)
+                if used: break
+                run(["systemctl", "--user", "stop", vnc, wm], check=False)
+                err = f"wayvnc failed on :{port} ({mode})"
+
+            if not used:
+                raise RuntimeError(err)
+            meta = {"name": name, "slice": sl, "wm_unit": wm_used, "wayland_display": wl, "display": xd, "dbus_address": daddr,
+                    "vnc_port": port, "width": aw, "height": ah, "renderer": used, "gpu": used == "gles2"}
+            mp.write_text(json.dumps(meta, indent=2))
+            print(json.dumps(meta))
+        except Exception as exc:
+            teardown(name); sys.exit(f"create {name!r} failed: {exc}")
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__.strip()); return
+    op = a[0]
+    if op == "create":
+        w, h, rep, i = 1280, 720, False, 2
+        while i < len(a):
+            if a[i] == "--width": w = int(a[i + 1]); i += 2
+            elif a[i] == "--height": h = int(a[i + 1]); i += 2
+            elif a[i] == "--replace": rep = True; i += 1
+            else: sys.exit(f"unknown flag: {a[i]}")
+        cmd_create(a[1], w, h, rep)
+    elif op == "launch":
+        m = meta_of(a[1]); argv = a[a.index("--") + 1:] if "--" in a else a[2:]
+        if not argv: sys.exit("launch requires a command after --")
+        u = f"agent-screen-{a[1]}-app-{int(time.time() * 1000) % 1000000}.service"
+        cmd = ["systemd-run", "--user", "--quiet", "--collect", "--same-dir", f"--slice={m['slice']}", f"--unit={u}",
+               "-E", f"XDG_RUNTIME_DIR={RUNTIME}", "-E", f"WAYLAND_DISPLAY={m['wayland_display']}",
+               "-E", f"DBUS_SESSION_BUS_ADDRESS={m['dbus_address']}", "-E", "XDG_CURRENT_DESKTOP=labwc",
+               "-E", f"PATH={os.environ.get('PATH', '')}"]
+        if m.get("display"): cmd += ["-E", f"DISPLAY={m['display']}"]
+        run(cmd + ["--", *argv]); print(json.dumps({"unit": u, "launched": argv}))
+    elif op == "env":
+        m = meta_of(a[1])
+        for k, v in [("XDG_RUNTIME_DIR", RUNTIME), ("WAYLAND_DISPLAY", m["wayland_display"]),
+                     ("DBUS_SESSION_BUS_ADDRESS", m["dbus_address"]), ("XDG_CURRENT_DESKTOP", "labwc")]:
+            print(f"export {k}={v}")
+        if m.get("display"): print(f"export DISPLAY={m['display']}")
+    elif op == "shot":
+        t0 = time.monotonic(); run(["grim", a[2]], env=env_of(meta_of(a[1])))
+        print(json.dumps({"path": a[2], "ms": round((time.monotonic() - t0) * 1000, 1)}))
+    elif op == "move":
+        with RfbClient(meta_of(a[1])["vnc_port"]) as c:
+            c.ptr(int(a[2]), int(a[3]), 0); time.sleep(0.03)
+        print('{"ok": true}')
+    elif op in ("click", "double-click"):
+        mask = BTN_MASK.get(a[4], 1) if op == "click" and len(a) > 4 else 1
+        x, y, n = int(a[2]), int(a[3]), 2 if op == "double-click" else 1
+        with RfbClient(meta_of(a[1])["vnc_port"]) as c:
+            c.ptr(x, y, 0); time.sleep(0.02)
+            for i in range(n):
+                c.ptr(x, y, mask); time.sleep(0.035); c.ptr(x, y, 0); time.sleep(0.05 if i + 1 < n else 0.03)
+        print('{"ok": true}')
+    elif op == "drag":
+        x1, y1, x2, y2 = map(int, a[2:6])
+        with RfbClient(meta_of(a[1])["vnc_port"]) as c:
+            c.ptr(x1, y1, 0); time.sleep(0.03); c.ptr(x1, y1, 1)
+            for i in range(1, 13):
+                c.ptr(int(x1 + (x2 - x1) * i / 12), int(y1 + (y2 - y1) * i / 12), 1); time.sleep(0.015)
+            c.ptr(x2, y2, 0); time.sleep(0.03)
+        print('{"ok": true}')
+    elif op == "scroll":
+        x, y, dy = map(int, a[2:5]); mask, notches = (16 if dy > 0 else 8), max(1, round(abs(dy) / 120))
+        with RfbClient(meta_of(a[1])["vnc_port"]) as c:
+            c.ptr(x, y, 0); time.sleep(0.02)
+            for _ in range(notches):
+                c.ptr(x, y, mask); time.sleep(0.02); c.ptr(x, y, 0); time.sleep(0.02)
+        print(json.dumps({"ok": True, "notches": notches}))
+    elif op == "type":
+        m = meta_of(a[1])
+        with RfbClient(m["vnc_port"]) as c:
+            c.warmup_keyboard()
+            for ch in a[2]:
+                if ord(ch) > 0x7E:  # not in wayvnc's keymap, which drops it silently
+                    time.sleep(0.03); run(["wtype", "-k", "Shift_L", "-s", "20", "--", ch], env=env_of(m)); continue
+                s = sym(ch); c.key(s, True); time.sleep(0.01); c.key(s, False); time.sleep(0.01)
+            time.sleep(0.03)
+        print('{"ok": true}')
+    elif op == "key":
+        with RfbClient(meta_of(a[1])["vnc_port"]) as c:
+            c.warmup_keyboard(); syms = [sym(p) for p in a[2].split("+")]
+            for s in syms: c.key(s, True); time.sleep(0.015)
+            for s in reversed(syms): c.key(s, False); time.sleep(0.015)
+            time.sleep(0.03)
+        print('{"ok": true}')
+    elif op == "list":
+        out = []
+        for p in sorted(ROOT.glob("*/meta.json")) if ROOT.exists() else []:
+            with contextlib.suppress(Exception):
+                m = json.loads(p.read_text()); m["active"] = active(m.get("wm_unit", f"agent-screen-{m['name']}-wm.service")); out.append(m)
+        print(json.dumps(out, indent=2))
+    elif op in ("gc", "destroy"):
+        removed = []
+        with lock():
+            if op == "destroy" and a[1] != "--all":
+                teardown(a[1]); print(json.dumps({"destroyed": a[1]})); return
+            for p in sorted(ROOT.glob("*/meta.json")) if ROOT.exists() else []:
+                with contextlib.suppress(Exception):
+                    m = json.loads(p.read_text()); n = m["name"]
+                    if op == "destroy" or not active(m.get("wm_unit", f"agent-screen-{n}-wm.service")):
+                        teardown(n); removed.append(n)
+        print(json.dumps({"destroyed" if op == "destroy" else "removed": removed}))
+    else:
+        sys.exit(f"unknown op: {op}")
+
+if __name__ == "__main__":
+    try: main()
+    except IndexError: sys.exit(f"missing argument\n\n{__doc__.strip()}")
+    except (RuntimeError, ValueError, OSError) as exc: sys.exit(f"agent-screen: {exc}")

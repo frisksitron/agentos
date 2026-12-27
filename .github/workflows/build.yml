@@ -1,0 +1,61 @@
+name: Build and test agentos
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency: # one promotion at a time, so an older build never replaces a newer :stable
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  BUILD: ${{ github.sha }}-${{ github.run_number }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-26.04 }
+          - { arch: arm64, runner: ubuntu-26.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - run: sudo podman build --network=host --build-arg "AGENTOS_BUILD=$BUILD" -t localhost/agentos .
+      - if: matrix.arch == 'amd64' # the arm64 runners have no KVM
+        run: test/boot.sh localhost/agentos
+      - if: github.event_name != 'pull_request'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | sudo podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          sudo podman push localhost/agentos "docker://${IMAGE,,}:candidate-${{ matrix.arch }}-$BUILD"
+
+  promote:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - run: echo "${{ secrets.GITHUB_TOKEN }}" | sudo podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Upgrade the current :stable to this build, then roll back
+        run: |
+          if sudo skopeo inspect --raw "docker://${IMAGE,,}:stable" >/dev/null; then
+            test/boot.sh "${IMAGE,,}:stable" "${IMAGE,,}:candidate-amd64-$BUILD"
+          else
+            echo "No :stable yet, so there is nothing to upgrade from."
+          fi
+      - name: Promote to :stable and :latest
+        run: |
+          sudo podman manifest create promote
+          for arch in amd64 arm64; do sudo podman manifest add promote "docker://${IMAGE,,}:candidate-$arch-$BUILD"; done
+          for tag in stable latest; do sudo podman manifest push --all promote "docker://${IMAGE,,}:$tag"; done

@@ -1,0 +1,5 @@
+# An SR-IOV virtual GPU has no display output, but Mesa 26 still opens its card node for
+# VK_KHR_display and fails with OUT_OF_HOST_MEMORY (killing vulkaninfo).
+# Restricting the card node to root makes Mesa skip it; hardware rendering uses renderD128.
+SUBSYSTEM=="drm", KERNEL=="card*", DRIVERS=="xe", OWNER="root", GROUP="root", MODE="0600", TAG-="uaccess"
+SUBSYSTEM=="drm", KERNEL=="card*", DRIVERS=="i915", OWNER="root", GROUP="root", MODE="0600", TAG-="uaccess"

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<zone>
+  <short>agentos</short>
+  <description>Restrict external interfaces to SSH and DHCPv6; tailscale0 is in the trusted zone.</description>
+  <service name="ssh"/>
+  <service name="dhcpv6-client"/>
+</zone>

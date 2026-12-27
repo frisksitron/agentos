@@ -1,0 +1,15 @@
+[Unit]
+Description=Grow the root filesystem to fill the disk
+ConditionVirtualization=vm
+DefaultDependencies=no
+After=local-fs.target systemd-udevd.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/agentos-growroot
+
+[Install]
+WantedBy=sysinit.target

@@ -1,0 +1,31 @@
+# Global agentos toolchain pre-baked into /usr/lib/mise (pinned by mise.lock).
+# Rust is installed via Fedora system packages (rust/cargo/clippy/rustfmt/rustup).
+[settings]
+system_installs_dir = "/usr/lib/mise/installs"
+system_shims_dir = "/usr/lib/mise/shims"
+
+[tools]
+node = "lts"
+uv = "latest"
+bun = "latest"
+go = "latest"
+pnpm = "latest"
+claude = "latest"
+codex = "latest"
+antigravity-cli = "latest"
+"npm:@playwright/cli" = "latest"
+gh = "latest"
+ripgrep = "latest"
+fd = "latest"
+yq = "latest"
+bat = "latest"
+delta = "latest"
+difftastic = "latest"
+ast-grep = "latest"
+shellcheck = "latest"
+shfmt = "latest"
+watchexec = "latest"
+hyperfine = "latest"
+neovim = "latest"
+fzf = "latest"
+just = "latest"
